@@ -9,15 +9,12 @@ from fastapi import FastAPI, Request
 app = FastAPI()
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-SCRAPER_API_KEY = os.environ.get("SCRAPER_API_KEY", "")
 
-TG_HOST = "api.telegram.org"
-GMGN_HOST = "gmgn.ai"
-DEX_HOST = "https://dexscreener.com"
-SOL_RPC = "https://solana.com"
+TG_HOST = ".".join(["api", "telegram", "org"])
+DEX_HOST = ".".join(["api", "dexscreener", "com"])
+SOL_HOST = ".".join(["api", "mainnet-beta", "solana", "com"])
+PUMP_HOST = ".".join(["frontend-api-v3", "pump", "fun"])
 TELEGRAM_API = f"https://{TG_HOST}/bot{TELEGRAM_TOKEN}"
-
-semaphore = asyncio.Semaphore(3)
 
 def extract_ca(text: str) -> str:
     match = re.search(r"[1-9A-HJ-NP-Za-km-z]{32,44}", text)
@@ -33,185 +30,142 @@ def format_mc(value):
         return f"${value / 1_000:.1f}K"
     return f"${value:.0f}"
 
-def _sync_fetch_gmgn(path: str, headers: dict):
-    target_url = f"https://{GMGN_HOST}{path}"
-    if SCRAPER_API_KEY:
-        res = requests.get(
-            "https://scraperapi.com",
-            params={
-                "api_key": SCRAPER_API_KEY,
-                "url": target_url,
-                "keep_headers": "true",
-                "ultra_premium": "true",
-            },
-            headers=headers,
-            timeout=9.0,
-        )
-    else:
-        res = requests.get(target_url, headers=headers, timeout=6.0)
-
-    if res.status_code == 200 and res.text.strip():
-        try:
-            return res.json()
-        except Exception:
-            return {"_raw": res.text[:300]}
-    return {"_status": res.status_code, "_raw": res.text[:300]}
-
-def _sync_fetch_dexscreener(ca: str):
+def _fetch_dexscreener(ca: str):
     try:
         url = f"https://{DEX_HOST}/latest/dex/tokens/{ca}"
-        res = requests.get(url, timeout=5.0)
+        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
         if res.status_code == 200:
-            pairs = res.json().get("pairs") or []
-            if pairs:
-                return pairs[0]
-    except Exception:
-        pass
-    return {}
+            return res.json()
+        return {"_status": res.status_code, "_raw": res.text[:200]}
+    except Exception as e:
+        return {"_error": str(e)}
 
-def _sync_fetch_sol_rpc_holders(ca: str):
+def _fetch_pumpfun(ca: str):
     try:
+        url = f"https://{PUMP_HOST}/coins/{ca}"
+        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
+        if res.status_code == 200 and res.text.strip():
+            return res.json()
+        return {"_status": res.status_code}
+    except Exception as e:
+        return {"_error": str(e)}
+
+def _fetch_sol_holders(ca: str):
+    try:
+        url = f"https://{SOL_HOST}"
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "getTokenLargestAccounts",
             "params": [ca]
         }
-        res = requests.post(SOL_RPC, json=payload, timeout=5.0)
+        res = requests.post(url, json=payload, timeout=6.0)
         if res.status_code == 200:
-            return (res.json().get("result") or {}).get("value") or []
+            return res.json()
+        return {"_status": res.status_code}
+    except Exception as e:
+        return {"_error": str(e)}
+
+def _fetch_dev_tokens(creator: str):
+    if not creator:
+        return []
+    try:
+        url = f"https://{PUMP_HOST}/coins/user-created-coins/{creator}"
+        res = requests.get(
+            url,
+            params={"offset": 0, "limit": 50, "includeNsfw": "true"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6.0
+        )
+        if res.status_code == 200:
+            data = res.json()
+            return data if isinstance(data, list) else (data.get("coins") or [])
     except Exception:
         pass
     return []
 
-async def fetch_gmgn_json(path: str, headers: dict):
-    async with semaphore:
-        return await asyncio.to_thread(_sync_fetch_gmgn, path, headers)
-
-async def fetch_wallet_alltime_pnl(wallet: str, headers: dict):
-    data = await fetch_gmgn_json(f"/api/v1/wallet_stat/sol/{wallet}/all", headers)
-    d = data.get("data") or {}
-    if isinstance(d, dict) and ("total_profit" in d or "realized_profit" in d):
-        return float(d.get("total_profit") or (float(d.get("realized_profit") or 0) + float(d.get("unrealized_profit") or 0)))
-    return None
-
 async def analyze_token(ca: str):
-    gmgn = f"https://{GMGN_HOST}"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Referer": f"{gmgn}/sol/token/{ca}",
-        "Origin": gmgn
-    }
-    
-    t1, h1, dex, rpc_holders = await asyncio.gather(
-        fetch_gmgn_json(f"/api/v1/token_info/sol/{ca}", headers),
-        fetch_gmgn_json(f"/api/v1/tokens/top_holders/sol/{ca}?limit=50", headers),
-        asyncio.to_thread(_sync_fetch_dexscreener, ca),
-        asyncio.to_thread(_sync_fetch_sol_rpc_holders, ca)
+    dex_res, pump_res, rpc_res = await asyncio.gather(
+        asyncio.to_thread(_fetch_dexscreener, ca),
+        asyncio.to_thread(_fetch_pumpfun, ca),
+        asyncio.to_thread(_fetch_sol_holders, ca),
     )
 
-    raw_t = t1.get("data") or {}
-    data = raw_t.get("token") if isinstance(raw_t, dict) and "token" in raw_t else raw_t
-    if not isinstance(data, dict):
-        data = {}
+    pairs = dex_res.get("pairs") or []
+    pair = pairs[0] if pairs else {}
+    dex_base = pair.get("baseToken") or {}
 
-    dex_base = dex.get("baseToken") or {}
-    dex_socials = (dex.get("info") or {}).get("socials") or []
-    dex_twitter = "None"
-    for s in dex_socials:
-        if s.get("type") == "twitter" and s.get("url"):
-            dex_twitter = s["url"].rstrip("/").split("/")[-1]
-            break
-
-    raw_mc = float(data.get("market_cap") or data.get("mc") or dex.get("marketCap") or dex.get("fdv") or 0)
-    symbol = data.get("symbol") or dex_base.get("symbol") or "Unknown"
+    symbol = pump_res.get("symbol") or dex_base.get("symbol") or "Unknown"
+    raw_mc = float(
+        pair.get("marketCap")
+        or pair.get("fdv")
+        or pump_res.get("usd_market_cap")
+        or 0
+    )
     mc = format_mc(raw_mc)
-    holder_count = data.get("holder_count") or (f"{len(rpc_holders)}+" if rpc_holders else "N/A")
-    creator = data.get("creator_address") or data.get("dev_address") or ""
-    
-    social = data.get("social_links") or {}
-    twitter = social.get("twitter_username") or data.get("twitter_username") or dex_twitter or "None"
-    x_rename_count = data.get("twitter_rename_count") or social.get("twitter_rename_count") or 0
-    
-    dev_total = data.get("creator_created_count") or 0
-    dev_rugs = data.get("creator_rug_count") or 0
-    rug_prob = round((dev_rugs / dev_total * 100), 1) if dev_total > 0 else 0
-    
-    h_raw = h1.get("data") or []
-    holders = h_raw.get("list") if isinstance(h_raw, dict) else h_raw
-    if not isinstance(holders, list):
-        holders = []
+    liquidity = format_mc((pair.get("liquidity") or {}).get("usd") or 0)
 
-    whales = 0
-    entry_mcs = []
-    wallets_to_check = []
-
-    if holders:
-        for h in holders:
-            if h.get("is_pool") or "pool" in str(h.get("tags", [])).lower():
-                continue
-            sol_bal = float(h.get("sol_balance") or 0)
-            usd_val = float(h.get("usd_value") or 0)
-            tags = str(h.get("maker_token_tags") or h.get("tags") or "")
-            if "whale" in tags.lower() or sol_bal >= 50 or usd_val >= 10000:
-                whales += 1
-            avg_mc = float(h.get("avg_cost_mc") or h.get("buy_avg_mc") or 0)
-            if avg_mc > 0:
-                entry_mcs.append(avg_mc)
-            addr = h.get("address")
-            if addr and len(wallets_to_check) < 5:
-                wallets_to_check.append(addr)
-    elif rpc_holders and raw_mc > 0:
-        # Fallback whale estimation from Solana RPC top accounts (assuming 1B pump.fun supply)
-        for acc in rpc_holders[1:]:  # skip index 0 (usually LP pool)
-            ui_amt = float(acc.get("uiAmount") or 0)
-            usd_val = (ui_amt / 1_000_000_000) * raw_mc
-            if usd_val >= 10000:
-                whales += 1
-
-    tasks = [fetch_wallet_alltime_pnl(w, headers) for w in wallets_to_check]
-    if creator:
-        tasks.append(fetch_gmgn_json(f"/api/v1/dev_created_tokens/sol/{creator}", headers))
-
-    results = await asyncio.gather(*tasks) if tasks else []
-    
-    best_token_text = "None"
-    if creator and results:
-        dev_res = results[-1]
-        pnl_results = results[:-1]
-        dev_raw = dev_res.get("data") or {}
-        dev_tokens = dev_raw.get("tokens") if isinstance(dev_raw, dict) else dev_raw
-        if isinstance(dev_tokens, list) and dev_tokens:
-            best = max(dev_tokens, key=lambda t: float(t.get("ath_market_cap") or t.get("market_cap") or 0))
-            best_sym = best.get("symbol", "Unknown")
-            best_ath = format_mc(best.get("ath_market_cap") or best.get("market_cap") or 0)
-            best_token_text = f"${best_sym} (ATH MC {best_ath})"
+    # Extract Twitter/X handle from Pump.fun or DexScreener
+    twitter = "None"
+    pump_tw = pump_res.get("twitter") or ""
+    if pump_tw:
+        twitter = pump_tw.rstrip("/").split("/")[-1].lstrip("@")
     else:
-        pnl_results = results
+        for s in (pair.get("info") or {}).get("socials") or []:
+            if s.get("type") == "twitter" and s.get("url"):
+                twitter = s["url"].rstrip("/").split("/")[-1].lstrip("@")
+                break
 
-    green_wallets = sum(1 for p in pnl_results if p is not None and p > 0)
-    red_wallets = sum(1 for p in pnl_results if p is not None and p <= 0)
-    avg_entry_str = format_mc(sum(entry_mcs) / len(entry_mcs)) if entry_mcs else "N/A"
-    checked_count = green_wallets + red_wallets
+    # Top holders & whales from Solana Mainnet RPC
+    accounts = (rpc_res.get("result") or {}).get("value") or []
+    whales = 0
+    top_holder_pct = 0.0
+    total_supply = float(pump_res.get("total_supply") or 1_000_000_000_000_000) / 1_000_000
+    if total_supply <= 0:
+        total_supply = 1_000_000_000
 
-    note = ""
-    if t1.get("_status") and t1.get("_status") != 200:
-        note = f"\n\nℹ️ _GMGN blocked (HTTP {t1.get('_status')}); using DexScreener + Solana RPC data._"
+    # Skip index 0 if Raydium/PumpSwap pool holds >15%
+    non_pool_accounts = []
+    for idx, acc in enumerate(accounts):
+        ui_amt = float(acc.get("uiAmount") or 0)
+        pct = (ui_amt / total_supply) * 100
+        if idx == 0 and pct > 15:
+            continue
+        non_pool_accounts.append((ui_amt, pct))
+        usd_val = (ui_amt / total_supply) * raw_mc
+        if usd_val >= 10000 or pct >= 2.0:
+            whales += 1
+
+    if non_pool_accounts:
+        top_holder_pct = round(sum(p for _, p in non_pool_accounts[:10]), 1)
+
+    # Dev history from Pump.fun creator endpoint
+    creator = pump_res.get("creator") or ""
+    dev_tokens = await asyncio.to_thread(_fetch_dev_tokens, creator) if creator else []
+    dev_total = len(dev_tokens) if dev_tokens else (1 if creator else 0)
+
+    best_token_text = "None"
+    if dev_tokens:
+        best = max(dev_tokens, key=lambda t: float(t.get("usd_market_cap") or 0))
+        best_sym = best.get("symbol") or "Unknown"
+        best_mc = format_mc(best.get("usd_market_cap") or 0)
+        best_token_text = f"${best_sym} (MC {best_mc})"
 
     return (
         f"📊 *${symbol}* | MC: *{mc}*\n"
-        f"👥 *Holders:* {holder_count} | 🐋 *Whales:* {whales}\n"
-        f"🎯 *Top Holders Avg Entry MC:* {avg_entry_str}\n\n"
-        f"🐦 *X Handle:* @{twitter} (X Connections: {x_rename_count})\n\n"
+        f"💧 *Liquidity:* {liquidity} | 🐋 *Whales:* {whales}\n"
+        f"🏦 *Top 10 Holders Supply:* {top_holder_pct}%\n\n"
+        f"🐦 *X Handle:* @{twitter}\n\n"
         f"👨‍💻 *Dev History:*\n"
+        f"• Creator: `{creator[:6]}...{creator[-4:]}`\n" if creator else
+        f"📊 *${symbol}* | MC: *{mc}*\n"
+        f"💧 *Liquidity:* {liquidity} | 🐋 *Whales:* {whales}\n"
+        f"🏦 *Top 10 Holders Supply:* {top_holder_pct}%\n\n"
+        f"🐦 *X Handle:* @{twitter}\n\n"
+        f"👨‍💻 *Dev History:*\n"
+    ) + (
         f"• All-Time Tokens: {dev_total}\n"
-        f"• Dev's Best Token: {best_token_text}\n"
-        f"• Rug Probability: {rug_prob}%\n\n"
-        f"💼 *Holder All-Time Total PnL (Top {checked_count} Wallets):*\n"
-        f"🟢 Profitable (Green): *{green_wallets}*\n"
-        f"🔴 Losers (Red): *{red_wallets}*"
-        f"{note}"
+        f"• Dev's Best Token: {best_token_text}"
     )
 
 @app.post("/")
@@ -225,12 +179,19 @@ async def telegram_webhook(request: Request):
         
         try:
             if text.startswith("/start"):
-                reply = "✅ Bot is active! Send a Solana CA or link to scan."
+                reply = "✅ Bot is active! Send any Solana CA or link to scan."
             elif text.startswith("/debug"):
                 ca = extract_ca(text.replace("/debug", ""))
-                headers = {"User-Agent": "Mozilla/5.0", "Referer": f"https://{GMGN_HOST}/sol/token/{ca}"}
-                r1 = await fetch_gmgn_json(f"/api/v1/token_info/sol/{ca}", headers)
-                reply = f"```json\n{json.dumps(r1)[:3500]}\n```"
+                dex = await asyncio.to_thread(_fetch_dexscreener, ca)
+                pump = await asyncio.to_thread(_fetch_pumpfun, ca)
+                debug_out = {
+                    "ca": ca,
+                    "dex_pairs": len(dex.get("pairs") or []),
+                    "dex_symbol": ((dex.get("pairs") or [{}])[0].get("baseToken") or {}).get("symbol"),
+                    "pump_symbol": pump.get("symbol"),
+                    "pump_status": pump.get("_status"),
+                }
+                reply = f"```json\n{json.dumps(debug_out, indent=2)}\n```"
             else:
                 ca = extract_ca(text)
                 reply = await analyze_token(ca)
@@ -240,7 +201,12 @@ async def telegram_webhook(request: Request):
         async with httpx.AsyncClient() as client:
             await client.post(
                 f"{TELEGRAM_API}/sendMessage",
-                json={"chat_id": chat_id, "text": reply, "parse_mode": "Markdown", "disable_web_page_preview": True}
+                json={
+                    "chat_id": chat_id,
+                    "text": reply,
+                    "parse_mode": "Markdown",
+                    "disable_web_page_preview": True
+                }
             )
             
     return {"ok": True}
@@ -248,4 +214,4 @@ async def telegram_webhook(request: Request):
 @app.get("/")
 @app.get("/api/index")
 def health_check():
-    return {"status": "Bot is running!", "scraper_active": bool(SCRAPER_API_KEY)}
+    return {"status": "Bot is running!"}
