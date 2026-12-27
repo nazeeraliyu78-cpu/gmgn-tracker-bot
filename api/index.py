@@ -36,7 +36,6 @@ def _sync_fetch_gmgn(path: str, headers: dict):
     target_url = f"https://{GMGN_HOST}{path}"
     if SCRAPER_API_KEY:
         encoded_url = urllib.parse.quote(target_url, safe="")
-        # Correct ScraperAPI endpoint is https://scraperapi.com
         proxy_url = f"http://scraperapi.com{SCRAPER_API_KEY}&url={encoded_url}&keep_headers=true"
         res = requests.get(proxy_url, headers=headers, timeout=9.0)
     else:
