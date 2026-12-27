@@ -1,14 +1,18 @@
 import os
 import json
 import asyncio
+import urllib.parse
 import httpx
 from fastapi import FastAPI, Request
 
 app = FastAPI()
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+SCRAPER_API_KEY = os.environ.get("SCRAPER_API_KEY", "")
+
 TG_HOST = "api.telegram.org"
 GMGN_HOST = "gmgn.ai"
+SCRAPER_HOST = "https://scraperapi.com"
 TELEGRAM_API = f"https://{TG_HOST}/bot{TELEGRAM_TOKEN}"
 
 def format_mc(value):
@@ -22,8 +26,14 @@ def format_mc(value):
     return f"${value:.0f}"
 
 async def fetch_gmgn_json(client: httpx.AsyncClient, path: str, headers: dict):
-    url = f"https://{GMGN_HOST}{path}"
-    res = await client.get(url, headers=headers, timeout=6.0)
+    target_url = f"https://{GMGN_HOST}{path}"
+    if SCRAPER_API_KEY:
+        encoded_url = urllib.parse.quote(target_url, safe="")
+        proxy_url = f"http://{SCRAPER_HOST}?api_key={SCRAPER_API_KEY}&url={encoded_url}&keep_headers=true"
+        res = await client.get(proxy_url, headers=headers, timeout=9.0)
+    else:
+        res = await client.get(target_url, headers=headers, timeout=6.0)
+        
     if res.status_code == 200 and res.text.strip():
         try:
             return res.json()
@@ -32,7 +42,7 @@ async def fetch_gmgn_json(client: httpx.AsyncClient, path: str, headers: dict):
     return {"_status": res.status_code, "_raw": res.text[:300]}
 
 async def fetch_wallet_alltime_pnl(client: httpx.AsyncClient, wallet: str, headers: dict):
-    # Try GMGN's v1 wallet stat endpoint
+    # Check GMGN's v1 wallet stat endpoint
     data = await fetch_gmgn_json(client, f"/api/v1/wallet_stat/sol/{wallet}/all", headers)
     d = data.get("data") or {}
     if isinstance(d, dict) and ("total_profit" in d or "realized_profit" in d):
@@ -54,14 +64,23 @@ async def analyze_token(ca: str):
         "Origin": gmgn
     }
     
-    async with httpx.AsyncClient(timeout=9.0) as client:
-        # Try both GMGN token endpoints in parallel
-        t1, t2 = await asyncio.gather(
+    async with httpx.AsyncClient(timeout=9.5) as client:
+        # 1. Fetch Token Info & Top Holders simultaneously
+        t1, h1 = await asyncio.gather(
             fetch_gmgn_json(client, f"/api/v1/token_info/sol/{ca}", headers),
-            fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/sol/{ca}", headers)
+            fetch_gmgn_json(client, f"/api/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
         )
         
-        raw_t = t1.get("data") or t2.get("data") or {}
+        # Fallback to quotation endpoints if v1 returned empty
+        if not t1.get("data"):
+            t1 = await fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/sol/{ca}", headers)
+        if not h1.get("data"):
+            h1 = await fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
+
+        if t1.get("_status") and t1.get("_status") != 200:
+            raise Exception(f"GMGN returned HTTP {t1.get('_status')}. Check ScraperAPI credits/key.")
+
+        raw_t = t1.get("data") or {}
         data = raw_t.get("token") if isinstance(raw_t, dict) and "token" in raw_t else raw_t
         if not isinstance(data, dict):
             data = {}
@@ -81,23 +100,8 @@ async def analyze_token(ca: str):
         dev_rugs = data.get("creator_rug_count") or 0
         rug_prob = round((dev_rugs / dev_total * 100), 1) if dev_total > 0 else 0
         
-        best_token_text = "None"
-        if creator:
-            dev_res = await fetch_gmgn_json(client, f"/api/v1/dev_created_tokens/sol/{creator}", headers)
-            dev_raw = dev_res.get("data") or {}
-            dev_tokens = dev_raw.get("tokens") if isinstance(dev_raw, dict) else dev_raw
-            if isinstance(dev_tokens, list) and dev_tokens:
-                best = max(dev_tokens, key=lambda t: float(t.get("ath_market_cap") or t.get("market_cap") or 0))
-                best_sym = best.get("symbol", "Unknown")
-                best_ath = format_mc(best.get("ath_market_cap") or best.get("market_cap") or 0)
-                best_token_text = f"${best_sym} (ATH MC {best_ath})"
-
-        # Fetch Top Holders (try both v1 and quotation endpoints)
-        h1, h2 = await asyncio.gather(
-            fetch_gmgn_json(client, f"/api/v1/tokens/top_holders/sol/{ca}?limit=50", headers),
-            fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
-        )
-        h_raw = h1.get("data") or h2.get("data") or []
+        # Process Holders List
+        h_raw = h1.get("data") or []
         holders = h_raw.get("list") if isinstance(h_raw, dict) else h_raw
         if not isinstance(holders, list):
             holders = []
@@ -118,12 +122,30 @@ async def analyze_token(ca: str):
             if avg_mc > 0:
                 entry_mcs.append(avg_mc)
             addr = h.get("address")
-            if addr and len(wallets_to_check) < 20:
+            # Check top 12 non-pool holders concurrently to stay fast & save credits
+            if addr and len(wallets_to_check) < 12:
                 wallets_to_check.append(addr)
 
-        pnl_results = await asyncio.gather(*[
-            fetch_wallet_alltime_pnl(client, w, headers) for w in wallets_to_check
-        ])
+        # 2. Fetch Dev's Best Token & Top 12 Holders All-Time PnL simultaneously
+        tasks = [fetch_wallet_alltime_pnl(client, w, headers) for w in wallets_to_check]
+        if creator:
+            tasks.append(fetch_gmgn_json(client, f"/api/v1/dev_created_tokens/sol/{creator}", headers))
+
+        results = await asyncio.gather(*tasks)
+        
+        best_token_text = "None"
+        if creator:
+            dev_res = results[-1]
+            pnl_results = results[:-1]
+            dev_raw = dev_res.get("data") or {}
+            dev_tokens = dev_raw.get("tokens") if isinstance(dev_raw, dict) else dev_raw
+            if isinstance(dev_tokens, list) and dev_tokens:
+                best = max(dev_tokens, key=lambda t: float(t.get("ath_market_cap") or t.get("market_cap") or 0))
+                best_sym = best.get("symbol", "Unknown")
+                best_ath = format_mc(best.get("ath_market_cap") or best.get("market_cap") or 0)
+                best_token_text = f"${best_sym} (ATH MC {best_ath})"
+        else:
+            pnl_results = results
 
         green_wallets = sum(1 for p in pnl_results if p is not None and p > 0)
         red_wallets = sum(1 for p in pnl_results if p is not None and p <= 0)
@@ -154,14 +176,13 @@ async def telegram_webhook(request: Request):
         text = update["message"]["text"].strip()
         
         if text.startswith("/start"):
-            reply = "✅ Bot is active! Send a Solana CA to scan (or send `/debug <CA>` to inspect raw GMGN response)."
+            reply = "✅ Bot is active with ScraperAPI! Send a Solana CA to scan."
         elif text.startswith("/debug "):
             ca = text.replace("/debug ", "").strip()
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=9.0) as client:
                 headers = {"User-Agent": "Mozilla/5.0", "Referer": f"https://{GMGN_HOST}/sol/token/{ca}"}
                 r1 = await fetch_gmgn_json(client, f"/api/v1/token_info/sol/{ca}", headers)
-                r2 = await fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/sol/{ca}", headers)
-                reply = f"```json\n{json.dumps({'v1': r1, 'quot': r2})[:3500]}\n```"
+                reply = f"```json\n{json.dumps(r1)[:3500]}\n```"
         else:
             try:
                 reply = await analyze_token(text)
@@ -179,4 +200,4 @@ async def telegram_webhook(request: Request):
 @app.get("/")
 @app.get("/api/index")
 def health_check():
-    return {"status": "Bot is running!"}
+    return {"status": "Bot is running!", "scraper_active": bool(SCRAPER_API_KEY)}
