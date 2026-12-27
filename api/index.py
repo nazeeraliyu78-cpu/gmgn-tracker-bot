@@ -2,7 +2,6 @@ import os
 import re
 import json
 import asyncio
-import urllib.parse
 import requests
 import httpx
 from fastapi import FastAPI, Request
@@ -35,9 +34,16 @@ def format_mc(value):
 def _sync_fetch_gmgn(path: str, headers: dict):
     target_url = f"https://{GMGN_HOST}{path}"
     if SCRAPER_API_KEY:
-        encoded_url = urllib.parse.quote(target_url, safe="")
-        proxy_url = f"http://scraperapi.com{SCRAPER_API_KEY}&url={encoded_url}&keep_headers=true"
-        res = requests.get(proxy_url, headers=headers, timeout=9.0)
+        res = requests.get(
+            "https://scraperapi.com",
+            params={
+                "api_key": SCRAPER_API_KEY,
+                "url": target_url,
+                "keep_headers": "true",
+            },
+            headers=headers,
+            timeout=9.0,
+        )
     else:
         res = requests.get(target_url, headers=headers, timeout=6.0)
 
