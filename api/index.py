@@ -42,13 +42,11 @@ async def fetch_gmgn_json(client: httpx.AsyncClient, path: str, headers: dict):
     return {"_status": res.status_code, "_raw": res.text[:300]}
 
 async def fetch_wallet_alltime_pnl(client: httpx.AsyncClient, wallet: str, headers: dict):
-    # Check GMGN's v1 wallet stat endpoint
     data = await fetch_gmgn_json(client, f"/api/v1/wallet_stat/sol/{wallet}/all", headers)
     d = data.get("data") or {}
     if isinstance(d, dict) and ("total_profit" in d or "realized_profit" in d):
         return float(d.get("total_profit") or (float(d.get("realized_profit") or 0) + float(d.get("unrealized_profit") or 0)))
     
-    # Fallback to smartmoney walletNew endpoint
     data2 = await fetch_gmgn_json(client, f"/defi/quotation/v1/smartmoney/sol/walletNew/{wallet}", headers)
     d2 = data2.get("data") or {}
     if isinstance(d2, dict) and ("total_profit" in d2 or "realized_profit_30d" in d2):
@@ -65,20 +63,18 @@ async def analyze_token(ca: str):
     }
     
     async with httpx.AsyncClient(timeout=9.5) as client:
-        # 1. Fetch Token Info & Top Holders simultaneously
         t1, h1 = await asyncio.gather(
             fetch_gmgn_json(client, f"/api/v1/token_info/sol/{ca}", headers),
             fetch_gmgn_json(client, f"/api/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
         )
         
-        # Fallback to quotation endpoints if v1 returned empty
         if not t1.get("data"):
             t1 = await fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/sol/{ca}", headers)
         if not h1.get("data"):
             h1 = await fetch_gmgn_json(client, f"/defi/quotation/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
 
         if t1.get("_status") and t1.get("_status") != 200:
-            raise Exception(f"GMGN returned HTTP {t1.get('_status')}. Check ScraperAPI credits/key.")
+            raise Exception(f"GMGN returned HTTP {t1.get('_status')}. Details: {t1.get('_raw', '')[:120]}")
 
         raw_t = t1.get("data") or {}
         data = raw_t.get("token") if isinstance(raw_t, dict) and "token" in raw_t else raw_t
@@ -90,17 +86,14 @@ async def analyze_token(ca: str):
         holder_count = data.get("holder_count") or 0
         creator = data.get("creator_address") or data.get("dev_address") or ""
         
-        # X Connection & Rename Count
         social = data.get("social_links") or {}
         twitter = social.get("twitter_username") or data.get("twitter_username") or "None"
         x_rename_count = data.get("twitter_rename_count") or social.get("twitter_rename_count") or 0
         
-        # Dev Stats & Best Token
         dev_total = data.get("creator_created_count") or 0
         dev_rugs = data.get("creator_rug_count") or 0
         rug_prob = round((dev_rugs / dev_total * 100), 1) if dev_total > 0 else 0
         
-        # Process Holders List
         h_raw = h1.get("data") or []
         holders = h_raw.get("list") if isinstance(h_raw, dict) else h_raw
         if not isinstance(holders, list):
@@ -122,11 +115,9 @@ async def analyze_token(ca: str):
             if avg_mc > 0:
                 entry_mcs.append(avg_mc)
             addr = h.get("address")
-            # Check top 12 non-pool holders concurrently to stay fast & save credits
             if addr and len(wallets_to_check) < 12:
                 wallets_to_check.append(addr)
 
-        # 2. Fetch Dev's Best Token & Top 12 Holders All-Time PnL simultaneously
         tasks = [fetch_wallet_alltime_pnl(client, w, headers) for w in wallets_to_check]
         if creator:
             tasks.append(fetch_gmgn_json(client, f"/api/v1/dev_created_tokens/sol/{creator}", headers))
@@ -175,19 +166,19 @@ async def telegram_webhook(request: Request):
         chat_id = update["message"]["chat"]["id"]
         text = update["message"]["text"].strip()
         
-        if text.startswith("/start"):
-            reply = "✅ Bot is active with ScraperAPI! Send a Solana CA to scan."
-        elif text.startswith("/debug "):
-            ca = text.replace("/debug ", "").strip()
-            async with httpx.AsyncClient(timeout=9.0) as client:
-                headers = {"User-Agent": "Mozilla/5.0", "Referer": f"https://{GMGN_HOST}/sol/token/{ca}"}
-                r1 = await fetch_gmgn_json(client, f"/api/v1/token_info/sol/{ca}", headers)
-                reply = f"```json\n{json.dumps(r1)[:3500]}\n```"
-        else:
-            try:
+        try:
+            if text.startswith("/start"):
+                reply = "✅ Bot is active! Send a Solana CA to scan."
+            elif text.startswith("/debug "):
+                ca = text.replace("/debug ", "").strip()
+                async with httpx.AsyncClient(timeout=9.0) as client:
+                    headers = {"User-Agent": "Mozilla/5.0", "Referer": f"https://{GMGN_HOST}/sol/token/{ca}"}
+                    r1 = await fetch_gmgn_json(client, f"/api/v1/token_info/sol/{ca}", headers)
+                    reply = f"```json\n{json.dumps(r1)[:3500]}\n```"
+            else:
                 reply = await analyze_token(text)
-            except Exception as e:
-                reply = f"⚠️ *Scan Failed:* {str(e)}"
+        except Exception as e:
+            reply = f"⚠️ *Error:* {str(e)}"
 
         async with httpx.AsyncClient() as client:
             await client.post(
