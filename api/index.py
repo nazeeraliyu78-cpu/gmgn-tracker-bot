@@ -6,7 +6,9 @@ from fastapi import FastAPI, Request
 app = FastAPI()
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_API = "https://telegram.org" + TELEGRAM_TOKEN
+TG_HOST = "api.telegram.org"
+GMGN_HOST = "gmgn.ai"
+TELEGRAM_API = f"https://{TG_HOST}/bot{TELEGRAM_TOKEN}"
 
 def format_mc(value):
     if not value:
@@ -19,13 +21,11 @@ def format_mc(value):
     return f"${value:.0f}"
 
 async def fetch_wallet_alltime_pnl(client: httpx.AsyncClient, wallet: str, headers: dict):
-    """Fetches a single holder's All-Time Total PnL from their GMGN profile (like Image 7 & 8)."""
     try:
-        url = f"https://gmgn.ai{wallet}"
+        url = f"https://{GMGN_HOST}/defi/quotation/v1/smartmoney/sol/walletNew/{wallet}"
         res = await client.get(url, headers=headers, timeout=4.0)
         if res.status_code == 200:
             w_data = res.json().get("data", {})
-            # All-time realized + unrealized PnL across all tokens
             total_pnl = float(w_data.get("total_profit") or w_data.get("realized_profit_30d") or 0)
             return total_pnl
     except Exception:
@@ -33,7 +33,7 @@ async def fetch_wallet_alltime_pnl(client: httpx.AsyncClient, wallet: str, heade
     return None
 
 async def analyze_token(ca: str):
-    gmgn = "https://gmgn.ai"
+    gmgn = f"https://{GMGN_HOST}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         "Accept": "application/json",
@@ -41,12 +41,12 @@ async def analyze_token(ca: str):
     }
     
     async with httpx.AsyncClient(timeout=8.0) as client:
-        # 1. Token Overview, X Connection, Security & Dev Info (Image 6)
+        # 1. Token Overview, X Connection & Dev Info
         token_url = f"{gmgn}/defi/quotation/v1/tokens/sol/{ca}"
         res = await client.get(token_url, headers=headers)
         
         if res.status_code != 200:
-            raise Exception(f"GMGN blocked Vercel's IP (HTTP {res.status_code}). We need a proxy or DexScreener/Helius backup.")
+            raise Exception(f"GMGN blocked Vercel IP (HTTP {res.status_code}).")
             
         data = res.json().get("data", {}).get("token", {})
         symbol = data.get("symbol", "Unknown")
@@ -54,12 +54,12 @@ async def analyze_token(ca: str):
         holder_count = data.get("holder_count", 0)
         creator = data.get("creator_address", "")
         
-        # X Connection & Rename Count (Image 6: "X Connection 6")
+        # X Connection & Rename Count
         social = data.get("social_links") or {}
         twitter = social.get("twitter_username") or data.get("twitter_username") or "None"
         x_rename_count = data.get("twitter_rename_count") or social.get("twitter_rename_count") or 0
         
-        # Dev Stats & Best Token (Image 6: "Dev's Best Token")
+        # Dev Stats & Best Token
         dev_total = data.get("creator_created_count", 0)
         dev_rugs = data.get("creator_rug_count", 0)
         rug_prob = round((dev_rugs / dev_total * 100), 1) if dev_total > 0 else 0
@@ -78,7 +78,7 @@ async def analyze_token(ca: str):
             except Exception:
                 best_token_text = "Unavailable"
 
-        # 2. Top Holders List: Whales, Avg Entry MC & All-Time Wallet PnL (Images 3, 7, 8, 9)
+        # 2. Top Holders List: Whales, Avg Entry MC & All-Time Wallet PnL
         holders_url = f"{gmgn}/defi/quotation/v1/tokens/top_holders/sol/{ca}?limit=50"
         holders_res = (await client.get(holders_url, headers=headers)).json()
         holders = holders_res.get("data", [])
@@ -87,29 +87,25 @@ async def analyze_token(ca: str):
         entry_mcs = []
         wallets_to_check = []
 
-        for idx, h in enumerate(holders):
-            # Skip liquidity pool (usually rank #1)
+        for h in holders:
             if h.get("is_pool") or "pool" in str(h.get("tags", [])).lower():
                 continue
                 
-            # Count whales (>$10k SOL/USD balance or whale tag)
             sol_bal = float(h.get("sol_balance") or 0)
             usd_val = float(h.get("usd_value") or 0)
             tags = str(h.get("maker_token_tags") or h.get("tags") or "")
             if "whale" in tags.lower() or sol_bal >= 50 or usd_val >= 10000:
                 whales += 1
                 
-            # Collect Avg Entry MC (Image 9)
             avg_mc = float(h.get("avg_cost_mc") or h.get("buy_avg_mc") or 0)
             if avg_mc > 0:
                 entry_mcs.append(avg_mc)
                 
-            # Queue top 25 real holders for concurrent All-Time Total PnL check
             addr = h.get("address")
             if addr and len(wallets_to_check) < 25:
                 wallets_to_check.append(addr)
 
-        # Fetch all 25 wallet profiles simultaneously so Vercel stays under 10 seconds
+        # Fetch 25 wallet profiles at the same time
         pnl_results = await asyncio.gather(*[
             fetch_wallet_alltime_pnl(client, w, headers) for w in wallets_to_check
         ])
