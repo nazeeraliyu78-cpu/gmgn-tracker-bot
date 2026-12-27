@@ -13,12 +13,16 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TG_HOST = ".".join(["api", "telegram", "org"])
 DEX_HOST = ".".join(["api", "dexscreener", "com"])
 SOL_HOST = ".".join(["api", "mainnet-beta", "solana", "com"])
-PUMP_HOST = ".".join(["frontend-api-v3", "pump", "fun"])
+PUMP_V1 = ".".join(["frontend-api", "pump", "fun"])
+PUMP_V3 = ".".join(["frontend-api-v3", "pump", "fun"])
 TELEGRAM_API = f"https://{TG_HOST}/bot{TELEGRAM_TOKEN}"
 
 def extract_ca(text: str) -> str:
     match = re.search(r"[1-9A-HJ-NP-Za-km-z]{32,44}", text)
     return match.group(0) if match else text.strip()
+
+def clean_md(text: str) -> str:
+    return str(text).replace("_", "\\_").replace("*", "\\*").replace("`", "")
 
 def format_mc(value):
     if not value:
@@ -36,19 +40,22 @@ def _fetch_dexscreener(ca: str):
         res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
         if res.status_code == 200:
             return res.json()
-        return {"_status": res.status_code, "_raw": res.text[:200]}
-    except Exception as e:
-        return {"_error": str(e)}
+    except Exception:
+        pass
+    return {}
 
 def _fetch_pumpfun(ca: str):
-    try:
-        url = f"https://{PUMP_HOST}/coins/{ca}"
-        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
-        if res.status_code == 200 and res.text.strip():
-            return res.json()
-        return {"_status": res.status_code}
-    except Exception as e:
-        return {"_error": str(e)}
+    for host in (PUMP_V3, PUMP_V1):
+        try:
+            url = f"https://{host}/coins/{ca}"
+            res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5.0)
+            if res.status_code == 200 and res.text.strip():
+                data = res.json()
+                if isinstance(data, dict) and data.get("mint"):
+                    return data
+        except Exception:
+            continue
+    return {}
 
 def _fetch_sol_holders(ca: str):
     try:
@@ -62,26 +69,58 @@ def _fetch_sol_holders(ca: str):
         res = requests.post(url, json=payload, timeout=6.0)
         if res.status_code == 200:
             return res.json()
-        return {"_status": res.status_code}
-    except Exception as e:
-        return {"_error": str(e)}
+    except Exception:
+        pass
+    return {}
+
+def _fetch_onchain_creator(ca: str):
+    try:
+        url = f"https://{SOL_HOST}"
+        # Get oldest transaction signatures for the mint to find deployer
+        res = requests.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress", "params": [ca, {"limit": 100}]},
+            timeout=5.0
+        )
+        sigs = res.json().get("result") or []
+        if not sigs:
+            return ""
+        oldest_sig = sigs[-1].get("signature")
+        tx_res = requests.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "getTransaction", "params": [oldest_sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}]},
+            timeout=5.0
+        )
+        tx = tx_res.json().get("result") or {}
+        keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+        for k in keys:
+            if isinstance(k, dict) and k.get("signer"):
+                return k.get("pubkey") or ""
+            elif isinstance(k, str):
+                return k
+    except Exception:
+        pass
+    return ""
 
 def _fetch_dev_tokens(creator: str):
     if not creator:
         return []
-    try:
-        url = f"https://{PUMP_HOST}/coins/user-created-coins/{creator}"
-        res = requests.get(
-            url,
-            params={"offset": 0, "limit": 50, "includeNsfw": "true"},
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=6.0
-        )
-        if res.status_code == 200:
-            data = res.json()
-            return data if isinstance(data, list) else (data.get("coins") or [])
-    except Exception:
-        pass
+    for host in (PUMP_V3, PUMP_V1):
+        try:
+            url = f"https://{host}/coins/user-created-coins/{creator}"
+            res = requests.get(
+                url,
+                params={"offset": 0, "limit": 50, "includeNsfw": "true"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=5.0
+            )
+            if res.status_code == 200:
+                data = res.json()
+                coins = data if isinstance(data, list) else (data.get("coins") or [])
+                if coins:
+                    return coins
+        except Exception:
+            continue
     return []
 
 async def analyze_token(ca: str):
@@ -92,10 +131,11 @@ async def analyze_token(ca: str):
     )
 
     pairs = dex_res.get("pairs") or []
-    pair = pairs[0] if pairs else {}
+    # Pick the pair with highest liquidity
+    pair = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0)) if pairs else {}
     dex_base = pair.get("baseToken") or {}
 
-    symbol = pump_res.get("symbol") or dex_base.get("symbol") or "Unknown"
+    symbol = clean_md(pump_res.get("symbol") or dex_base.get("symbol") or "Unknown")
     raw_mc = float(
         pair.get("marketCap")
         or pair.get("fdv")
@@ -104,16 +144,17 @@ async def analyze_token(ca: str):
     )
     mc = format_mc(raw_mc)
     liquidity = format_mc((pair.get("liquidity") or {}).get("usd") or 0)
+    vol_24h = format_mc((pair.get("volume") or {}).get("h24") or 0)
 
-    # Extract Twitter/X handle from Pump.fun or DexScreener
+    # Extract Twitter/X handle
     twitter = "None"
     pump_tw = pump_res.get("twitter") or ""
     if pump_tw:
-        twitter = pump_tw.rstrip("/").split("/")[-1].lstrip("@")
+        twitter = clean_md(pump_tw.rstrip("/").split("/")[-1].lstrip("@"))
     else:
         for s in (pair.get("info") or {}).get("socials") or []:
             if s.get("type") == "twitter" and s.get("url"):
-                twitter = s["url"].rstrip("/").split("/")[-1].lstrip("@")
+                twitter = clean_md(s["url"].rstrip("/").split("/")[-1].lstrip("@"))
                 break
 
     # Top holders & whales from Solana Mainnet RPC
@@ -124,7 +165,6 @@ async def analyze_token(ca: str):
     if total_supply <= 0:
         total_supply = 1_000_000_000
 
-    # Skip index 0 if Raydium/PumpSwap pool holds >15%
     non_pool_accounts = []
     for idx, acc in enumerate(accounts):
         ui_amt = float(acc.get("uiAmount") or 0)
@@ -139,34 +179,33 @@ async def analyze_token(ca: str):
     if non_pool_accounts:
         top_holder_pct = round(sum(p for _, p in non_pool_accounts[:10]), 1)
 
-    # Dev history from Pump.fun creator endpoint
-    creator = pump_res.get("creator") or ""
+    # Creator & Dev history
+    creator = pump_res.get("creator") or await asyncio.to_thread(_fetch_onchain_creator, ca)
     dev_tokens = await asyncio.to_thread(_fetch_dev_tokens, creator) if creator else []
     dev_total = len(dev_tokens) if dev_tokens else (1 if creator else 0)
 
     best_token_text = "None"
     if dev_tokens:
         best = max(dev_tokens, key=lambda t: float(t.get("usd_market_cap") or 0))
-        best_sym = best.get("symbol") or "Unknown"
+        best_sym = clean_md(best.get("symbol") or "Unknown")
         best_mc = format_mc(best.get("usd_market_cap") or 0)
         best_token_text = f"${best_sym} (MC {best_mc})"
 
-    return (
-        f"📊 *${symbol}* | MC: *{mc}*\n"
-        f"💧 *Liquidity:* {liquidity} | 🐋 *Whales:* {whales}\n"
-        f"🏦 *Top 10 Holders Supply:* {top_holder_pct}%\n\n"
-        f"🐦 *X Handle:* @{twitter}\n\n"
-        f"👨‍💻 *Dev History:*\n"
-        f"• Creator: `{creator[:6]}...{creator[-4:]}`\n" if creator else
-        f"📊 *${symbol}* | MC: *{mc}*\n"
-        f"💧 *Liquidity:* {liquidity} | 🐋 *Whales:* {whales}\n"
-        f"🏦 *Top 10 Holders Supply:* {top_holder_pct}%\n\n"
-        f"🐦 *X Handle:* @{twitter}\n\n"
-        f"👨‍💻 *Dev History:*\n"
-    ) + (
-        f"• All-Time Tokens: {dev_total}\n"
-        f"• Dev's Best Token: {best_token_text}"
-    )
+    lines = [
+        f"📊 *${symbol}* | MC: *{mc}*",
+        f"💧 *Liquidity:* {liquidity} | 📈 *24h Vol:* {vol_24h}",
+        f"🐋 *Whales:* {whales} | 🏦 *Top 10 Supply:* {top_holder_pct}%",
+        "",
+        f"🐦 *X Handle:* @{twitter}",
+        "",
+        "👨‍💻 *Dev History:*",
+    ]
+    if creator:
+        lines.append(f"• Creator: `{creator[:6]}...{creator[-4:]}`")
+    lines.append(f"• All-Time Tokens: {dev_total}")
+    lines.append(f"• Dev's Best Token: {best_token_text}")
+
+    return "\n".join(lines)
 
 @app.post("/")
 @app.post("/api/index")
@@ -189,7 +228,6 @@ async def telegram_webhook(request: Request):
                     "dex_pairs": len(dex.get("pairs") or []),
                     "dex_symbol": ((dex.get("pairs") or [{}])[0].get("baseToken") or {}).get("symbol"),
                     "pump_symbol": pump.get("symbol"),
-                    "pump_status": pump.get("_status"),
                 }
                 reply = f"```json\n{json.dumps(debug_out, indent=2)}\n```"
             else:
@@ -199,7 +237,7 @@ async def telegram_webhook(request: Request):
             reply = f"⚠️ *Error:* {type(e).__name__}: {str(e)}"
 
         async with httpx.AsyncClient() as client:
-            await client.post(
+            res = await client.post(
                 f"{TELEGRAM_API}/sendMessage",
                 json={
                     "chat_id": chat_id,
@@ -208,6 +246,16 @@ async def telegram_webhook(request: Request):
                     "disable_web_page_preview": True
                 }
             )
+            # Fallback to plain text if Telegram Markdown ever fails
+            if res.status_code != 200:
+                await client.post(
+                    f"{TELEGRAM_API}/sendMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "text": reply.replace("*", "").replace("`", ""),
+                        "disable_web_page_preview": True
+                    }
+                )
             
     return {"ok": True}
 
