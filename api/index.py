@@ -40,6 +40,7 @@ def _sync_fetch_gmgn(path: str, headers: dict):
                 "api_key": SCRAPER_API_KEY,
                 "url": target_url,
                 "keep_headers": "true",
+                "premium": "true",
             },
             headers=headers,
             timeout=9.0,
@@ -53,6 +54,17 @@ def _sync_fetch_gmgn(path: str, headers: dict):
         except Exception:
             return {"_raw": res.text[:300]}
     return {"_status": res.status_code, "_raw": res.text[:300]}
+
+def _sync_fetch_dexscreener(ca: str):
+    try:
+        res = requests.get(f"https://dexscreener.com{ca}", timeout=5.0)
+        if res.status_code == 200:
+            pairs = res.json().get("pairs") or []
+            if pairs:
+                return pairs[0]
+    except Exception:
+        pass
+    return {}
 
 async def fetch_gmgn_json(path: str, headers: dict):
     async with semaphore:
@@ -79,9 +91,10 @@ async def analyze_token(ca: str):
         "Origin": gmgn
     }
     
-    t1, h1 = await asyncio.gather(
+    t1, h1, dex = await asyncio.gather(
         fetch_gmgn_json(f"/api/v1/token_info/sol/{ca}", headers),
-        fetch_gmgn_json(f"/api/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
+        fetch_gmgn_json(f"/api/v1/tokens/top_holders/sol/{ca}?limit=50", headers),
+        asyncio.to_thread(_sync_fetch_dexscreener, ca)
     )
     
     if not t1.get("data"):
@@ -89,7 +102,7 @@ async def analyze_token(ca: str):
     if not h1.get("data"):
         h1 = await fetch_gmgn_json(f"/defi/quotation/v1/tokens/top_holders/sol/{ca}?limit=50", headers)
 
-    if t1.get("_status") and t1.get("_status") != 200:
+    if t1.get("_status") and t1.get("_status") != 200 and not dex:
         raise Exception(f"GMGN returned HTTP {t1.get('_status')}. Details: {t1.get('_raw', '')[:120]}")
 
     raw_t = t1.get("data") or {}
@@ -97,13 +110,17 @@ async def analyze_token(ca: str):
     if not isinstance(data, dict):
         data = {}
 
-    symbol = data.get("symbol") or "Unknown"
-    mc = format_mc(data.get("market_cap") or data.get("mc") or 0)
-    holder_count = data.get("holder_count") or 0
+    dex_base = dex.get("baseToken") or {}
+    dex_socials = (dex.get("info") or {}).get("socials") or []
+    dex_twitter = next((s.get("url", "").split("/")[-1] for s in dex_socials if s.get("type") == "twitter"), "None")
+
+    symbol = data.get("symbol") or dex_base.get("symbol") or "Unknown"
+    mc = format_mc(data.get("market_cap") or data.get("mc") or dex.get("marketCap") or dex.get("fdv") or 0)
+    holder_count = data.get("holder_count") or "N/A"
     creator = data.get("creator_address") or data.get("dev_address") or ""
     
     social = data.get("social_links") or {}
-    twitter = social.get("twitter_username") or data.get("twitter_username") or "None"
+    twitter = social.get("twitter_username") or data.get("twitter_username") or dex_twitter or "None"
     x_rename_count = data.get("twitter_rename_count") or social.get("twitter_rename_count") or 0
     
     dev_total = data.get("creator_created_count") or 0
@@ -138,10 +155,10 @@ async def analyze_token(ca: str):
     if creator:
         tasks.append(fetch_gmgn_json(f"/api/v1/dev_created_tokens/sol/{creator}", headers))
 
-    results = await asyncio.gather(*tasks)
+    results = await asyncio.gather(*tasks) if tasks else []
     
     best_token_text = "None"
-    if creator:
+    if creator and results:
         dev_res = results[-1]
         pnl_results = results[:-1]
         dev_raw = dev_res.get("data") or {}
@@ -159,6 +176,10 @@ async def analyze_token(ca: str):
     avg_entry_str = format_mc(sum(entry_mcs) / len(entry_mcs)) if entry_mcs else "N/A"
     checked_count = green_wallets + red_wallets
 
+    note = ""
+    if t1.get("_status") and t1.get("_status") != 200:
+        note = f"\n\n⚠️ _GMGN blocked (HTTP {t1.get('_status')}); showing DexScreener fallback data._"
+
     return (
         f"📊 *${symbol}* | MC: *{mc}*\n"
         f"👥 *Holders:* {holder_count} | 🐋 *Whales:* {whales}\n"
@@ -171,6 +192,7 @@ async def analyze_token(ca: str):
         f"💼 *Holder All-Time Total PnL (Top {checked_count} Wallets):*\n"
         f"🟢 Profitable (Green): *{green_wallets}*\n"
         f"🔴 Losers (Red): *{red_wallets}*"
+        f"{note}"
     )
 
 @app.post("/")
